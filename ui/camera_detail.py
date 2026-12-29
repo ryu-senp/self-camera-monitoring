@@ -183,30 +183,44 @@ class CameraDetailWidget(QWidget):
         self._ptz.stop_requested.connect(self._on_ptz_stop)
         self._ptz.setEnabled(False)
 
+        self._ptz_status = QLabel("—")
+        self._ptz_status.setAlignment(Qt.AlignCenter)
+        self._ptz_status.setStyleSheet(
+            "color: #8b949e; font-size: 10px; background: transparent;"
+        )
+
         ptz_row = QHBoxLayout()
-        ptz_row.setContentsMargins(12, 10, 12, 10)
+        ptz_row.setContentsMargins(12, 6, 12, 6)
         ptz_row.addStretch()
         ptz_row.addWidget(self._ptz)
         ptz_row.addStretch()
 
+        ptz_layout = QVBoxLayout()
+        ptz_layout.setContentsMargins(0, 6, 0, 6)
+        ptz_layout.setSpacing(4)
+        ptz_layout.addWidget(self._ptz_status)
+        ptz_layout.addLayout(ptz_row)
+
         ptz_widget = QWidget()
-        ptz_widget.setLayout(ptz_row)
+        ptz_widget.setLayout(ptz_layout)
         ptz_widget.setStyleSheet(
             "background: #161b22; border-top: 1px solid #30363d;"
         )
-        ptz_widget.setFixedHeight(150)
+        ptz_widget.setFixedHeight(160)
 
         # ── Layout principal ────────────────────────────────────────────────
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        ptz_widget.hide()   # PTZ deshabilitado temporalmente
         layout.addWidget(self._video,    stretch=1)
         layout.addWidget(info_widget)
         layout.addWidget(audio_widget)
         layout.addWidget(ptz_widget)
 
     # ── API pública ──────────────────────────────────────────────────────────
+
+    def set_ptz_status(self, msg: str):
+        self._ptz_status.setText(msg)
 
     def load_camera(self, config: CameraConfig, worker: StreamWorker):
         """Carga una cámara en el panel central."""

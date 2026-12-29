@@ -34,7 +34,7 @@ class MainWindow(QMainWindow):
         self._workers:    dict[str, StreamWorker]  = {}
         self._thumbnails: dict[str, ThumbnailTile] = {}
         self._recorders:  dict[str, Recorder]      = {}
-        self._ptz:        dict = {}
+        self._ptz_workers: dict = {}   # camera_id → PTZWorker
         self._audio:         AudioWorker | None       = None
         self._dying_audio:   list                    = []   # workers detenidos esperando que el thread termine
         self._selected_id:   str | None              = None
@@ -207,7 +207,9 @@ class MainWindow(QMainWindow):
             })
             self._manager.update_camera(updated)
             # Reiniciar PTZ para que tome los nuevos datos ONVIF
-            self._ptz.pop(camera_id, None)
+            w = self._ptz_workers.pop(camera_id, None)
+            if w:
+                w.shutdown()
 
     def _on_camera_updated(self, config: CameraConfig):
         # Actualizar miniatura
@@ -394,6 +396,8 @@ class MainWindow(QMainWindow):
         worker = self._workers.get(camera_id)
         if config and worker:
             self._detail.load_camera(config, worker)
+            host = config.onvif_host or config.rtsp_host
+            self._detail.set_ptz_status(f"ONVIF {host}:{config.onvif_port}")
 
         # Reiniciar AudioWorker (siempre muteado)
         self._stop_audio()
@@ -426,18 +430,23 @@ class MainWindow(QMainWindow):
     # ── PTZ ──────────────────────────────────────────────────────────────────
 
     def _on_ptz_requested(self, camera_id: str, pan: float, tilt: float, zoom: float):
-        from core.ptz_controller import PTZController   # lazy: evita importar onvif en startup
+        from core.ptz_controller import PTZWorker   # lazy: evita importar onvif en startup
         config = self._manager.get_camera(camera_id)
         if not config:
             return
-        controller = self._ptz.setdefault(camera_id, PTZController(config))
-        try:
-            if pan == 0 and tilt == 0 and zoom == 0:
-                controller.stop_move()
-            else:
-                controller.move(pan, tilt, zoom)
-        except Exception as e:
-            QMessageBox.warning(self, "PTZ Error", str(e))
+        if camera_id not in self._ptz_workers:
+            worker = PTZWorker(config)
+            worker.error.connect(
+                lambda msg: self.statusBar().showMessage(msg, 6_000)
+            )
+            worker.status.connect(self._detail.set_ptz_status)
+            host = config.onvif_host or config.rtsp_host
+            self._detail.set_ptz_status(
+                f"ONVIF {host}:{config.onvif_port} — conectando..."
+            )
+            worker.start()
+            self._ptz_workers[camera_id] = worker
+        self._ptz_workers[camera_id].send(pan, tilt, zoom)
 
     # ── Grabación ────────────────────────────────────────────────────────────
 
@@ -520,4 +529,7 @@ class MainWindow(QMainWindow):
             rec.stop()
         for worker in self._workers.values():
             worker.stop()
+        for w in self._ptz_workers.values():
+            w.shutdown()
+        self._ptz_workers.clear()
         event.accept()

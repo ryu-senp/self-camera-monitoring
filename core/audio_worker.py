@@ -9,6 +9,8 @@ from PyQt5.QtCore import QThread, pyqtSignal
 
 import imageio_ffmpeg
 
+from core.subprocess_utils import hidden_process_kwargs
+
 _FFMPEG_EXE     = imageio_ffmpeg.get_ffmpeg_exe()
 _CREDENTIAL_RE  = re.compile(r'(rtsp://[^:@/\s]+:)[^@\s]+(@)', re.IGNORECASE)
 
@@ -206,6 +208,7 @@ class AudioWorker(QThread):
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,   # Fix Bug 2: capturar en lugar de descartar
                     bufsize=10 * _BYTES_PER_CHUNK,
+                    **hidden_process_kwargs(),
                 )
                 # Drenar stderr en background para que el pipe no se bloquee
                 threading.Thread(
