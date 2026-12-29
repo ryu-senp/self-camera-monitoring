@@ -14,6 +14,7 @@ from PyQt5.QtCore import pyqtSignal, Qt, QThread
 from PyQt5.QtGui import QColor
 
 from core.camera import CameraConfig
+from core.subprocess_utils import hidden_process_kwargs
 
 
 # ── WS-Discovery constants ────────────────────────────────────────────────────
@@ -239,6 +240,7 @@ class _ProbeWorker(QThread):
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
+                **hidden_process_kwargs(),
             )
             try:
                 _, stderr = proc.communicate(timeout=12)
@@ -261,17 +263,146 @@ class _ProbeWorker(QThread):
             self.result.emit(False, f"✗ Error: {e}")
 
 
+_ONVIF_CANDIDATE_PORTS = [80, 8080, 8000, 8888, 8899, 2000, 8090, 8181]
+
+
+class _TcpScanWorker(QThread):
+    """Escanea todos los puertos 1-9999 de una IP con concurrencia."""
+    progress = pyqtSignal(str)   # actualizaciones en tiempo real
+    done     = pyqtSignal(list)  # lista final de puertos abiertos (int)
+
+    _TOTAL   = 9999
+    _WORKERS = 150
+    _TIMEOUT = 0.3
+
+    def __init__(self, ip: str):
+        super().__init__()
+        self._ip = ip
+
+    def run(self):
+        self.progress.emit(f"Escaneando puertos 1–{self._TOTAL}...")
+        open_ports: list[int] = []
+
+        def check(p: int):
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.settimeout(self._TIMEOUT)
+                    if s.connect_ex((self._ip, p)) == 0:
+                        return p
+            except Exception:
+                pass
+            return None
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self._WORKERS) as ex:
+                futures = {ex.submit(check, p): p for p in range(1, self._TOTAL + 1)}
+                completed = 0
+                for future in concurrent.futures.as_completed(futures):
+                    completed += 1
+                    result = future.result()
+                    if result:
+                        open_ports.append(result)
+                        self.progress.emit(f"Puerto {result} abierto — {completed}/{self._TOTAL}")
+                    elif completed % 1000 == 0:
+                        self.progress.emit(f"Escaneando... {completed}/{self._TOTAL}")
+        except Exception as exc:
+            print(f"[TcpScan] excepción en scan: {exc}")
+
+        open_ports.sort()
+        print(f"[TcpScan] {self._ip} — puertos abiertos: {open_ports}")
+        self.done.emit(open_ports)
+
+
+class _OnvifProbeWorker(QThread):
+    """Prueba ONVIF con credenciales en una lista de puertos ya conocidos."""
+    progress  = pyqtSignal(str)        # mensaje de progreso
+    found     = pyqtSignal(int, str)   # (puerto, mensaje final)
+    not_found = pyqtSignal(str)        # mensaje de error final
+
+    def __init__(self, ip: str, user: str, pwd: str, ports: list):
+        super().__init__()
+        self._ip    = ip
+        self._user  = user
+        self._pwd   = pwd
+        self._ports = ports   # puertos ya conocidos como abiertos
+
+    def run(self):
+        import os
+        from onvif import ONVIFCamera
+
+        if not self._ports:
+            self.not_found.emit("No hay puertos abiertos para probar")
+            return
+
+        wsdl_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "wsdl")
+        for p in self._ports:
+            self.progress.emit(f"ONVIF puerto {p}...")
+            try:
+                cam = ONVIFCamera(self._ip, p, self._user, self._pwd, wsdl_dir)
+                cam.create_devicemgmt_service().GetDeviceInformation()
+                self.found.emit(p, f"✓ ONVIF en puerto {p}")
+                return
+            except Exception as exc:
+                err = str(exc).lower()
+                if "401" in err or "unauthorized" in err or "not authorized" in err:
+                    self.found.emit(p, f"✓ ONVIF en puerto {p} (verifica credenciales)")
+                    return
+                print(f"[OnvifProbe] puerto {p} descartado: {exc}")
+
+        self.not_found.emit(
+            f"ONVIF no detectado en {len(self._ports)} puerto(s) — verifica credenciales"
+        )
+
+
+class _PtzTestWorker(QThread):
+    """Envía un movimiento PTZ breve y para, para verificar que funciona."""
+    result = pyqtSignal(bool, str)   # (ok, mensaje)
+
+    def __init__(self, ip: str, port: int, user: str, pwd: str):
+        super().__init__()
+        self._ip   = ip
+        self._port = port
+        self._user = user
+        self._pwd  = pwd
+
+    def run(self):
+        import os, time
+        from onvif import ONVIFCamera
+
+        wsdl_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "wsdl")
+        try:
+            cam     = ONVIFCamera(self._ip, self._port, self._user, self._pwd, wsdl_dir)
+            media   = cam.create_media_service()
+            ptz     = cam.create_ptz_service()
+            token   = media.GetProfiles()[0].token
+            req = ptz.create_type("ContinuousMove")
+            req.ProfileToken = token
+            req.Velocity = {"PanTilt": {"x": 0.0, "y": 0.3}, "Zoom": {"x": 0.0}}
+            ptz.ContinuousMove(req)
+            time.sleep(0.5)
+            ptz.Stop({"ProfileToken": token})
+            self.result.emit(True, f"✓ PTZ respondió en puerto {self._port}")
+        except Exception as exc:
+            err = str(exc).lower()
+            if "401" in err or "unauthorized" in err or "not authorized" in err:
+                self.result.emit(False, "PTZ: credenciales incorrectas")
+            else:
+                self.result.emit(False, f"PTZ error: {exc}")
+
+
 # ── Diálogo para agregar cámara ───────────────────────────────────────────────
 
 class _AddCameraDialog(QDialog):
     def __init__(self, ip: str, xaddr: str = "", parent=None):
         super().__init__(parent)
-        self._ip    = ip
-        self._xaddr = xaddr
+        self._ip          = ip
+        self._xaddr       = xaddr
+        self._open_ports: list[int] = []   # puertos abiertos detectados por TCP scan
         self.setWindowTitle(f"Agregar cámara  —  {ip}")
         self.setMinimumWidth(360)
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
         self._setup_ui()
+        self._start_tcp_scan()
 
     def _setup_ui(self):
         def field(placeholder="", echo=QLineEdit.Normal):
@@ -284,17 +415,54 @@ class _AddCameraDialog(QDialog):
         self._user = field("usuario")
         self._pass = field("contraseña", QLineEdit.Password)
 
-        # ONVIF host — pre-llenado si viene de WS-Discovery
-        onvif_default = ""
+        # ONVIF host + port — pre-llenados con la IP de la cámara (o desde WS-Discovery)
+        onvif_host_default = self._ip   # siempre igual a la IP de la cámara
+        onvif_port_default = 80
         if self._xaddr:
             try:
-                onvif_default = urlparse(self._xaddr).hostname or self._ip
+                parsed = urlparse(self._xaddr)
+                onvif_host_default = parsed.hostname or self._ip
+                if parsed.port:
+                    onvif_port_default = parsed.port
             except Exception:
-                onvif_default = self._ip
-        self._onvif_host = QLineEdit()
-        self._onvif_host.setPlaceholderText("IP del servicio ONVIF (opcional, para PTZ)")
-        if onvif_default:
-            self._onvif_host.setText(onvif_default)
+                pass
+        self._onvif_host = QLineEdit(onvif_host_default)
+        self._onvif_host.setReadOnly(True)
+        self._onvif_host.setStyleSheet(
+            "background: #161b22; color: #8b949e; border: 1px solid #21262d;"
+            " border-radius: 5px; padding: 5px 8px;"
+        )
+
+        self._onvif_port_default = onvif_port_default
+        self._onvif_port = QComboBox()
+        self._onvif_port.setEditable(True)
+        self._onvif_port.addItem(str(onvif_port_default))
+        self._onvif_port.setFixedWidth(100)
+
+        self._ptz_btn = QPushButton("🕹 Probar PTZ")
+        self._ptz_btn.setFixedHeight(24)
+        self._ptz_btn.setEnabled(False)
+        self._ptz_btn.setStyleSheet("""
+            QPushButton {
+                background: #21262d; color: #c9d1d9;
+                border: 1px solid #30363d; border-radius: 4px; font-size: 10px;
+                padding: 0 8px;
+            }
+            QPushButton:hover { background: #30363d; }
+            QPushButton:disabled { color: #8b949e; }
+        """)
+        self._ptz_btn.clicked.connect(self._test_ptz)
+        self._detect_lbl = QLabel("")
+        self._detect_lbl.setStyleSheet(
+            "font-size: 10px; background: transparent; color: #8b949e;"
+        )
+
+        onvif_port_row = QHBoxLayout()
+        onvif_port_row.setSpacing(6)
+        onvif_port_row.addWidget(self._onvif_port)
+        onvif_port_row.addWidget(self._ptz_btn)
+        onvif_port_row.addWidget(self._detect_lbl)
+        onvif_port_row.addStretch()
 
         # Path / canal RTSP
         _PATHS = [
@@ -345,11 +513,12 @@ class _AddCameraDialog(QDialog):
             l.setStyleSheet("color: #8b949e; font-size: 11px; background: transparent;")
             return l
 
-        form.addRow(lbl("Nombre:"),       self._name)
-        form.addRow(lbl("Usuario:"),      self._user)
-        form.addRow(lbl("Contraseña:"),   self._pass)
-        form.addRow(lbl("ONVIF host:"),   self._onvif_host)
-        form.addRow(lbl("Canal / Path:"), self._path_combo)
+        form.addRow(lbl("Nombre:"),        self._name)
+        form.addRow(lbl("Usuario:"),       self._user)
+        form.addRow(lbl("Contraseña:"),    self._pass)
+        form.addRow(lbl("ONVIF host:"),    self._onvif_host)
+        form.addRow(lbl("ONVIF puerto:"),  onvif_port_row)
+        form.addRow(lbl("Canal / Path:"),  self._path_combo)
         self._path_custom_row_lbl = lbl("")
         form.addRow(self._path_custom_row_lbl, self._path_custom)
         form.addRow(lbl("URL:"),          self._url_preview)
@@ -387,6 +556,55 @@ class _AddCameraDialog(QDialog):
         layout.addLayout(form)
         layout.addLayout(test_row)
         layout.addWidget(buttons)
+
+    def _start_tcp_scan(self):
+        """Arranca automáticamente al abrir el diálogo — detecta puertos abiertos."""
+        self._ptz_btn.setEnabled(False)
+        self._set_detect_label("Escaneando puertos...", "#e3b341")
+        self._tcp_scanner = _TcpScanWorker(self._ip)
+        self._tcp_scanner.progress.connect(lambda msg: self._set_detect_label(msg, "#e3b341"))
+        self._tcp_scanner.done.connect(self._on_tcp_scan_done)
+        self._tcp_scanner.start()
+
+    def _on_tcp_scan_done(self, open_ports: list):
+        print(f"[AddCameraDialog] _on_tcp_scan_done: {open_ports}")
+        self._open_ports = open_ports
+        if open_ports:
+            self._onvif_port.clear()
+            for p in open_ports:
+                self._onvif_port.addItem(str(p))
+            default_str = str(self._onvif_port_default)
+            idx = self._onvif_port.findText(default_str)
+            self._onvif_port.setCurrentIndex(idx if idx >= 0 else 0)
+            self._set_detect_label(
+                f"{len(open_ports)} puerto(s) — selecciona y prueba PTZ",
+                "#8b949e",
+            )
+        else:
+            self._set_detect_label("Sin puertos abiertos detectados", "#f85149")
+        self._ptz_btn.setEnabled(True)
+
+    def _set_detect_label(self, text: str, color: str):
+        self._detect_lbl.setStyleSheet(
+            f"font-size: 10px; background: transparent; color: {color};"
+        )
+        self._detect_lbl.setText(text)
+
+    def _test_ptz(self):
+        self._ptz_btn.setEnabled(False)
+        self._set_detect_label("Probando PTZ...", "#e3b341")
+        self._ptz_worker = _PtzTestWorker(
+            self._onvif_host.text().strip(),
+            self.get_onvif_port(),
+            self._user.text().strip(),
+            self._pass.text(),
+        )
+        self._ptz_worker.result.connect(self._on_ptz_result)
+        self._ptz_worker.start()
+
+    def _on_ptz_result(self, ok: bool, msg: str):
+        self._set_detect_label(msg, "#2ea043" if ok else "#f85149")
+        self._ptz_btn.setEnabled(True)
 
     def _refresh_url_preview(self):
         self._url_preview.setText(self._build_url())
@@ -450,6 +668,12 @@ class _AddCameraDialog(QDialog):
 
     def get_onvif_host(self) -> str:
         return self._onvif_host.text().strip()
+
+    def get_onvif_port(self) -> int:
+        try:
+            return int(self._onvif_port.currentText())
+        except ValueError:
+            return 80
 
     def get_rtsp_url(self) -> str:
         return self._build_url()
@@ -608,7 +832,7 @@ class NetworkScanDialog(QDialog):
             rtsp_port  = 554,
             rtsp_path  = dialog.get_path(),
             onvif_host = dialog.get_onvif_host(),
-            onvif_port = 80,
+            onvif_port = dialog.get_onvif_port(),
             username   = dialog.get_username(),
             password   = dialog.get_password(),
         )

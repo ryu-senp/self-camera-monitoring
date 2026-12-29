@@ -8,6 +8,7 @@ from PyQt5.QtCore import QThread, pyqtSignal
 import imageio_ffmpeg
 
 from core.camera import CameraConfig
+from core.subprocess_utils import hidden_process_kwargs
 
 RECONNECT_DELAY = 5
 FRAME_W, FRAME_H = 1280, 720
@@ -99,6 +100,7 @@ class StreamWorker(QThread):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 bufsize=10 * FRAME_W * FRAME_H * 3,
+                **hidden_process_kwargs(),
             )
             # Guardar proc antes del sleep para que stop() pueda matarlo
             self._proc = proc
